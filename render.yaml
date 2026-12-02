@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: model-api
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: NODE_ENV
+        value: production
+      - key: MODEL_API_ADMIN_PASSWORD
+        sync: false
