@@ -1,0 +1,1374 @@
+import http from "node:http";
+import https from "node:https";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const IS_RENDER = process.env.MODEL_API_RENDER === "true" || process.env.RENDER === "true" || process.env.RENDER === "1";
+const HOST = process.env.HOST || (IS_RENDER ? "0.0.0.0" : "127.0.0.1");
+const PORT = Number(process.env.PORT || 8787);
+const DATA_DIR = process.env.MODEL_API_DATA_DIR || (IS_RENDER ? "/var/data" : path.join(os.homedir(), ".model-api"));
+const DATA_FILE = path.join(DATA_DIR, "data.json");
+const PROVIDER_FILE = path.join(DATA_DIR, "provider.json");
+const TLS_PFX_FILE = path.join(DATA_DIR, "localhost.pfx");
+const TLS_META_FILE = path.join(DATA_DIR, "tls.json");
+const ADMIN_TOKEN_FILE = path.join(DATA_DIR, "admin-token.txt");
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const API_VERSION = "2026-10-21";
+const APP_VERSION = "2.0.1";
+
+const config = {
+  upstreamUrl: (process.env.MODEL_API_UPSTREAM_URL || "https://api.anthropic.com").replace(/\/+$/, ""),
+  upstreamKey: process.env.MODEL_API_UPSTREAM_KEY || "",
+  workspaceId: process.env.MODEL_API_UPSTREAM_WORKSPACE_ID || "",
+  opusModel: process.env.MODEL_API_OPUS_MODEL || "claude-opus-5-5",
+  fableModel: process.env.MODEL_API_FABLE_MODEL || "claude-fable-5-2",
+  sonnetModel: process.env.MODEL_API_SONNET_MODEL || "claude-sonnet-5-5",
+  haikuModel: process.env.MODEL_API_HAIKU_MODEL || "claude-haiku-5-5"
+};
+
+const sha256 = value => crypto.createHash("sha256").update(value).digest("hex");
+const randomToken = () => "mk_" + crypto.randomBytes(32).toString("base64url");
+const now = () => new Date().toISOString();
+
+let db;
+let saveQueue = Promise.resolve();
+const rateBuckets = new Map();
+const MAX_CONCURRENT_UPSTREAM = Math.max(1, Number(process.env.MODEL_API_MAX_CONCURRENT || 20));
+const MAX_CONCURRENT_PER_KEY = Math.max(1, Number(process.env.MODEL_API_MAX_CONCURRENT_PER_KEY || 3));
+let inFlightRequests = 0;
+const inFlightByKey = new Map();
+const quotaReservations = new Map();
+
+function acquireUpstreamSlot(keyId) {
+  if (inFlightRequests >= MAX_CONCURRENT_UPSTREAM) return "global";
+  const activeForKey = inFlightByKey.get(keyId) || 0;
+  if (activeForKey >= MAX_CONCURRENT_PER_KEY) return "key";
+  inFlightRequests += 1;
+  inFlightByKey.set(keyId, activeForKey + 1);
+  return null;
+}
+
+function releaseUpstreamSlot(keyId) {
+  inFlightRequests = Math.max(0, inFlightRequests - 1);
+  const activeForKey = Math.max(0, (inFlightByKey.get(keyId) || 0) - 1);
+  if (activeForKey) inFlightByKey.set(keyId, activeForKey);
+  else inFlightByKey.delete(keyId);
+}
+
+function estimateInputTokens(value) {
+  let textCharacters = 0;
+  let imageCount = 0;
+  const visit = (item, key = "") => {
+    if (item == null) return;
+    if (Array.isArray(item)) { for (const child of item) visit(child, key); return; }
+    if (typeof item === "string") {
+      if (key === "data" || key === "base64" || key === "signature") return;
+      textCharacters += item.length;
+      return;
+    }
+    if (typeof item !== "object") return;
+    if (item.type === "image" || item.type === "input_image") imageCount += 1;
+    for (const [childKey, child] of Object.entries(item)) visit(child, childKey);
+  };
+  visit(value);
+  return Math.max(1, Math.ceil(textCharacters / 4) + imageCount * 1600);
+}
+
+async function countProviderInputTokens(req, body, model) {
+  // Anthropic's count_tokens endpoint counts structured inputs (including
+  // tools, images and documents) without creating a generation. Some
+  // provider-side tools/connectors are not supported there, so failures
+  // deliberately fall back to the local conservative estimate.
+  const countBody = { model, messages: body.messages };
+  for (const key of ["system", "tools", "tool_choice", "thinking", "output_config", "cache_control", "speed", "context_management", "compaction"]) {
+    if (body[key] !== undefined) countBody[key] = body[key];
+  }
+  try {
+    const response = await fetch(`${config.upstreamUrl}/v1/messages/count_tokens`, {
+      method: "POST",
+      headers: getUpstreamRequestHeaders(req),
+      body: JSON.stringify(countBody),
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!response.ok) return null;
+    const payload = await response.json();
+    const count = Number(payload?.input_tokens);
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+  } catch {
+    return null;
+  }
+}
+
+function reserveHourlyQuota(keyId, body, globalLimit, model, modelLimit = 0, providerInputTokens = null) {
+  const globalCap = Math.max(0, Number(globalLimit) || 0);
+  const modelCap = Math.max(0, Number(modelLimit) || 0);
+  if (globalCap <= 0 && modelCap <= 0) return { ok: true, id: null, reservedTokens: 0 };
+
+  const nowMs = Date.now();
+  const cutoff = nowMs - 60 * 60 * 1000;
+  // The hourly allowance belongs to this local installation, not to an
+  // individual mk_ key. All local keys and configured models share one pool.
+  const recentUsage = db.usageEvents.filter(event =>
+    new Date(event.createdAt).getTime() >= cutoff
+  );
+  const globalUsed = recentUsage.reduce((sum, event) => sum + Number(event.totalTokens || 0), 0);
+  const modelUsage = recentUsage.filter(event => event.model === model);
+  const modelUsed = modelUsage.reduce((sum, event) => sum + Number(event.totalTokens || 0), 0);
+  let earliestExpiry = Infinity;
+  for (const event of recentUsage) {
+    const timestamp = new Date(event.createdAt).getTime();
+    if (Number.isFinite(timestamp)) earliestExpiry = Math.min(earliestExpiry, timestamp + 60 * 60 * 1000);
+  }
+
+  let globalReserved = 0;
+  let modelReserved = 0;
+  for (const [reservationKeyId, keyReservations] of quotaReservations) {
+    for (const [id, reservation] of keyReservations) {
+      if (reservation.createdAt <= cutoff) {
+        keyReservations.delete(id);
+        db.pendingQuotaReservations = (db.pendingQuotaReservations || []).filter(item => item.id !== id);
+        continue;
+      }
+      globalReserved += reservation.tokens;
+      if (reservation.model === model) modelReserved += reservation.tokens;
+      earliestExpiry = Math.min(earliestExpiry, reservation.createdAt + 60 * 60 * 1000);
+    }
+    if (!keyReservations.size) quotaReservations.delete(reservationKeyId);
+  }
+
+  // Create the new per-key bucket only after the cleanup pass above. Creating
+  // it before iteration would let the cleanup delete this empty bucket before
+  // the reservation is inserted, hiding active reservations from other keys.
+  let reservations = quotaReservations.get(keyId);
+  if (!reservations) {
+    reservations = new Map();
+    quotaReservations.set(keyId, reservations);
+  }
+
+  const maxOutput = Math.max(1, Math.min(10_000_000, Math.floor(safeNumber(body.max_tokens, 4096))));
+  const providerCountAvailable = Number.isSafeInteger(providerInputTokens) && providerInputTokens >= 0;
+  const estimatedInput = providerCountAvailable
+    ? providerInputTokens
+    : estimateInputTokens({ system: body.system, messages: body.messages, tools: body.tools });
+  const reserveTokens = estimatedInput + maxOutput;
+  const globalTotal = globalUsed + globalReserved;
+  const modelTotal = modelUsed + modelReserved;
+  const globalExceeded = globalCap > 0 && globalTotal + reserveTokens > globalCap;
+  const modelExceeded = modelCap > 0 && modelTotal + reserveTokens > modelCap;
+  if (globalExceeded || modelExceeded) {
+    const retryAfter = Number.isFinite(earliestExpiry)
+      ? Math.max(1, Math.ceil((earliestExpiry - nowMs) / 1000))
+      : 60;
+    return {
+      ok: false,
+      used: globalExceeded ? globalTotal : modelTotal,
+      reserveTokens,
+      retryAfter,
+      scope: modelExceeded ? model : "all models",
+      limit: modelExceeded ? modelCap : globalCap
+    };
+  }
+
+  const id = crypto.randomUUID();
+  const reservation = { id, keyId, model, tokens: reserveTokens, createdAt: nowMs };
+  reservations.set(id, reservation);
+  db.pendingQuotaReservations ||= [];
+  db.pendingQuotaReservations.push(reservation);
+  return { ok: true, id, reservedTokens: reserveTokens, inputCountMode: providerCountAvailable ? "provider" : "local-estimate" };
+}
+
+function releaseQuotaReservation(keyId, reservationId) {
+  if (!reservationId) return;
+  const reservations = quotaReservations.get(keyId);
+  reservations?.delete(reservationId);
+  if (reservations && !reservations.size) quotaReservations.delete(keyId);
+  db.pendingQuotaReservations = (db.pendingQuotaReservations || []).filter(item => item.id !== reservationId);
+}
+
+function settleQuotaReservation(keyId, reservationId) {
+  if (!reservationId) return null;
+  const reservations = quotaReservations.get(keyId);
+  const reservation = reservations?.get(reservationId) || null;
+  releaseQuotaReservation(keyId, reservationId);
+  return reservation;
+}
+let providerTest = null;
+let adminToken = process.env.MODEL_API_ADMIN_TOKEN || "";
+
+function consumeRateLimit(keyId, limit) {
+  const cutoff = Date.now() - 60_000;
+  const recent = (rateBuckets.get(keyId) || []).filter(timestamp => timestamp > cutoff);
+  if (recent.length >= limit) {
+    rateBuckets.set(keyId, recent);
+    return false;
+  }
+  recent.push(Date.now());
+  rateBuckets.set(keyId, recent);
+  return true;
+}
+
+async function loadDb() {
+  if (IS_RENDER && !process.env.MODEL_API_ADMIN_TOKEN) {
+    throw new Error("На Render необходимо задать секретную переменную MODEL_API_ADMIN_TOKEN перед запуском.");
+  }
+  if (IS_RENDER && DATA_DIR !== "/var/data" && !DATA_DIR.startsWith("/var/data/")) {
+    console.warn("ВНИМАНИЕ: MODEL_API_DATA_DIR находится вне постоянного диска Render; данные могут потеряться при перезапуске.");
+  }
+  await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+  // Keep the local owner data directory private on POSIX systems. Windows
+  // uses the current user profile ACL; the service never binds to a LAN IP.
+  if (process.platform !== "win32") await fs.chmod(DATA_DIR, 0o700).catch(() => {});
+  if (!adminToken) {
+    try {
+      adminToken = (await fs.readFile(ADMIN_TOKEN_FILE, "utf8")).trim();
+    } catch {
+      adminToken = "madmin_" + crypto.randomBytes(32).toString("base64url");
+      await fs.writeFile(ADMIN_TOKEN_FILE, adminToken + "\n", { mode: 0o600, flag: "wx" }).catch(async error => {
+        if (error.code === "EEXIST") adminToken = (await fs.readFile(ADMIN_TOKEN_FILE, "utf8")).trim();
+        else throw error;
+      });
+      console.log("\nПЕРВИЧНЫЙ КЛЮЧ ВХОДА В ЛИЧНУЮ ПАНЕЛЬ (сохрани его):\n" + adminToken + "\n");
+    }
+    if (process.platform !== "win32") await fs.chmod(ADMIN_TOKEN_FILE, 0o600).catch(() => {});
+  }
+  try {
+    db = JSON.parse(await fs.readFile(DATA_FILE, "utf8"));
+  } catch {
+    db = { keys: [], requests: [], settings: { requestLimit: 60, hourlyTokenLimit: 500_000_000 }, createdAt: now() };
+    await saveDb();
+  }
+  if (!Array.isArray(db.keys)) db.keys = [];
+  if (!Array.isArray(db.requests)) db.requests = [];
+  if (!Array.isArray(db.usageEvents)) db.usageEvents = [];
+  if (!Array.isArray(db.pendingQuotaReservations)) db.pendingQuotaReservations = [];
+  // Restore still-live reservations after a process restart. Stale entries
+  // are discarded only after their one-hour rolling window has elapsed.
+  const reservationCutoff = Date.now() - 60 * 60 * 1000;
+  db.pendingQuotaReservations = db.pendingQuotaReservations.filter(item =>
+    item && typeof item.id === "string" && typeof item.keyId === "string" &&
+    Number.isFinite(Number(item.tokens)) && Number(item.tokens) > 0 &&
+    Number(item.createdAt) > reservationCutoff
+  );
+  for (const item of db.pendingQuotaReservations) {
+    let reservations = quotaReservations.get(item.keyId);
+    if (!reservations) { reservations = new Map(); quotaReservations.set(item.keyId, reservations); }
+    reservations.set(item.id, { tokens: Number(item.tokens), model: String(item.model || "unknown"), createdAt: Number(item.createdAt) });
+  }
+  if (!db.settings) db.settings = { requestLimit: 60, hourlyTokenLimit: 500_000_000 };
+  if (!Number.isFinite(Number(db.settings.hourlyTokenLimit))) db.settings.hourlyTokenLimit = 500_000_000;
+  db.settings.modelHourlyLimits ||= {};
+  const oldQuotaLabels = [["Claude Opus 5", "Claude Opus 5.5"], ["Claude Fable 5", "Claude Fable 5.2"], ["Claude Sonnet 5", "Claude Sonnet 5.5"], ["Claude Haiku 4.5", "Claude Haiku 5.5"]];
+  for (const [oldLabel, newLabel] of oldQuotaLabels) {
+    if (db.settings.modelHourlyLimits[newLabel] === undefined && db.settings.modelHourlyLimits[oldLabel] !== undefined) db.settings.modelHourlyLimits[newLabel] = db.settings.modelHourlyLimits[oldLabel];
+  }
+  if (process.platform !== "win32") await fs.chmod(DATA_FILE, 0o600).catch(() => {});
+  try {
+    const provider = JSON.parse(await fs.readFile(PROVIDER_FILE, "utf8"));
+    if (!process.env.MODEL_API_UPSTREAM_KEY && provider.apiKey) config.upstreamKey = provider.apiKey;
+    if (!process.env.MODEL_API_UPSTREAM_URL && provider.url) config.upstreamUrl = String(provider.url).replace(/\/+$/, "");
+    if (!process.env.MODEL_API_UPSTREAM_WORKSPACE_ID && provider.workspaceId) config.workspaceId = String(provider.workspaceId);
+    if (!process.env.MODEL_API_OPUS_MODEL && provider.modelIds?.opus) config.opusModel = String(provider.modelIds.opus);
+    if (!process.env.MODEL_API_FABLE_MODEL && provider.modelIds?.fable) config.fableModel = String(provider.modelIds.fable);
+    if (!process.env.MODEL_API_SONNET_MODEL && provider.modelIds?.sonnet) config.sonnetModel = String(provider.modelIds.sonnet);
+    if (!process.env.MODEL_API_HAIKU_MODEL && provider.modelIds?.haiku) config.haikuModel = String(provider.modelIds.haiku);
+    if (process.platform !== "win32") await fs.chmod(PROVIDER_FILE, 0o600).catch(() => {});
+  } catch {    // Provider configuration is optional until the user adds an Anthropic API key.
+  }
+}
+
+function currentModelIds() {
+  return { opus: config.opusModel, fable: config.fableModel, sonnet: config.sonnetModel, haiku: config.haikuModel };
+}
+
+function normalizeModelIds(input = {}) {
+  const current = currentModelIds();
+  const result = {};
+  for (const key of ["opus", "fable", "sonnet", "haiku"]) {
+    const value = String(input[key] ?? current[key]).trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value)) {
+      throw Object.assign(new Error(`Некорректный ID модели ${key}: используй 1–128 символов A-Z, a-z, 0-9, точку, подчёркивание, двоеточие или дефис.`), { status: 400 });
+    }
+    result[key] = value;
+  }
+  if (new Set(Object.values(result)).size !== 4) {
+    throw Object.assign(new Error("ID четырёх моделей должны быть уникальными."), { status: 400 });
+  }
+  return result;
+}
+
+async function writeProviderConfig(provider) {
+  await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tempProvider = PROVIDER_FILE + "." + crypto.randomUUID() + ".tmp";
+  try {
+    await fs.writeFile(tempProvider, JSON.stringify(provider, null, 2), { mode: 0o600 });
+    await fs.rename(tempProvider, PROVIDER_FILE);
+    if (process.platform !== "win32") await fs.chmod(PROVIDER_FILE, 0o600);
+  } finally {
+    await fs.rm(tempProvider, { force: true }).catch(() => {});
+  }
+}
+
+async function saveDb() {
+  const writeSnapshot = async () => {
+    const temp = DATA_FILE + "." + crypto.randomUUID() + ".tmp";
+    try {
+      await fs.writeFile(temp, JSON.stringify(db, null, 2), { mode: 0o600 });
+      await fs.rename(temp, DATA_FILE);
+    } finally {
+      await fs.rm(temp, { force: true }).catch(() => {});
+    }
+  };
+  saveQueue = saveQueue.then(writeSnapshot, writeSnapshot);
+  return saveQueue;
+}
+
+async function loadTlsOptions() {
+  if (process.platform !== "win32") return null;
+  try {
+    const meta = JSON.parse(await fs.readFile(TLS_META_FILE, "utf8"));
+    const pfx = await fs.readFile(TLS_PFX_FILE);
+    if (meta.passphrase && pfx.length) return { pfx, passphrase: meta.passphrase };
+  } catch {
+    // Create a local certificate on first Windows launch.
+  }
+
+  const passphrase = crypto.randomBytes(32).toString("base64url");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$cert = New-SelfSignedCertificate -Subject 'CN=localhost' -CertStoreLocation 'Cert:\\CurrentUser\\My' -FriendlyName 'Model API Local Gateway' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(3) -TextExtension @('2.5.29.17={text}DNS=localhost&IPAddress=127.0.0.1')",
+    "$pwd = ConvertTo-SecureString $env:MODEL_API_TLS_PASSWORD -AsPlainText -Force",
+    "Export-PfxCertificate -Cert $cert -FilePath $env:MODEL_API_TLS_PFX -Password $pwd | Out-Null",
+    "Export-Certificate -Cert $cert -FilePath $env:MODEL_API_TLS_CER -Type CERT | Out-Null",
+    "Import-Certificate -FilePath $env:MODEL_API_TLS_CER -CertStoreLocation 'Cert:\CurrentUser\Root' | Out-Null",
+    "Write-Output $cert.Thumbprint"
+  ].join("; ");
+
+  const result = await new Promise(resolve => {
+    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
+      windowsHide: true,
+      env: {
+        ...process.env,
+        MODEL_API_TLS_PASSWORD: passphrase,
+        MODEL_API_TLS_PFX: TLS_PFX_FILE,
+        MODEL_API_TLS_CER: path.join(DATA_DIR, "localhost.cer")
+      },
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", chunk => stdout += chunk);
+    child.stderr.on("data", chunk => stderr += chunk);
+    child.on("error", error => resolve({ code: 1, stdout, stderr: error.message }));
+    child.on("close", code => resolve({ code, stdout, stderr }));
+  });
+  if (result.code !== 0) {
+    console.error("Не удалось автоматически создать HTTPS-сертификат:", result.stderr || result.stdout);
+    return null;
+  }
+
+  await fs.writeFile(TLS_META_FILE, JSON.stringify({ passphrase, createdAt: now() }, null, 2), { mode: 0o600 });
+  return { pfx: await fs.readFile(TLS_PFX_FILE), passphrase };
+}
+
+function send(res, status, data, headers = {}) {
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "x-frame-options": "DENY",
+    ...headers
+  });
+  res.end(JSON.stringify(data));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let settled = false;
+    const chunks = [];
+    const fail = (message, status) => {
+      if (settled) return;
+      settled = true;
+      reject(Object.assign(new Error(message), { status }));
+    };
+    req.on("data", chunk => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        chunks.length = 0;
+        fail("Тело запроса слишком большое (максимум 2 МБ)", 413);
+        // Дочитываем и отбрасываем остаток, чтобы сервер мог вернуть HTTP 413,
+        // а не обрывал TCP-соединение до отправки ответа.
+        req.resume();
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    req.on("end", () => {
+      if (settled) return;
+      try {
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+        settled = true;
+        resolve(body);
+      } catch {
+        fail("Некорректный JSON", 400);
+      }
+    });
+    req.on("error", error => {
+      if (!settled) {
+        settled = true;
+        reject(error);
+      }
+    });
+  });
+}
+
+function getAuthToken(req) {
+  const auth = req.headers.authorization || "";
+  const bearer = auth.match(/^Bearer\s+(.+)$/i);
+  return req.headers["x-api-key"] || bearer?.[1] || "";
+}
+
+function findKey(token) {
+  if (!token) return null;
+  const digest = Buffer.from(sha256(token), "hex");
+  return db.keys.find(item => {
+    const stored = Buffer.from(item.hash, "hex");
+    return stored.length === digest.length && crypto.timingSafeEqual(stored, digest) && !item.revoked;
+  }) || null;
+}
+
+function publicKey(item) {
+  const currentTime = Date.now();
+  const hourSince = currentTime - 60 * 60 * 1000;
+  const daySince = currentTime - 24 * 60 * 60 * 1000;
+  const events = (db?.usageEvents || []).filter(event => event.keyId === item.id);
+  const sumSince = cutoff => events.reduce((sum, event) =>
+    new Date(event.createdAt).getTime() >= cutoff ? sum + Number(event.totalTokens || 0) : sum, 0);
+  return {
+    id: item.id,
+    name: item.name,
+    prefix: item.prefix,
+    createdAt: item.createdAt,
+    lastUsedAt: item.lastUsedAt || null,
+    revoked: !!item.revoked,
+    tokensLastHour: sumSince(hourSince),
+    tokensLast24Hours: sumSince(daySince),
+    requestsLast24Hours: (db?.requests || []).filter(request => request.keyId === item.id && new Date(request.createdAt).getTime() >= daySince).length
+  };
+}
+
+function getModelAlias(model) {
+  const value = String(model || "").trim().toLowerCase();
+  const models = [
+    { aliases: ["claude-opus-5", "claude-opus-5-5", config.opusModel.toLowerCase()], name: "Claude Opus 5.5", upstream: config.opusModel },
+    { aliases: ["claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", config.fableModel.toLowerCase()], name: "Claude Fable 5.2", upstream: config.fableModel },
+    { aliases: ["claude-sonnet-5", "claude-sonnet-5-5", config.sonnetModel.toLowerCase()], name: "Claude Sonnet 5.5", upstream: config.sonnetModel },
+    { aliases: ["claude-haiku-4-5-20251001", "claude-haiku-5", "claude-haiku-5-5", config.haikuModel.toLowerCase()], name: "Claude Haiku 5.5", upstream: config.haikuModel }
+  ];
+  const match = models.find(item => item.aliases.includes(value));
+  return match ? { alias: match.name, upstream: match.upstream } : { alias: String(model || "unknown"), upstream: null };
+}
+
+
+function getUpstreamRequestHeaders(req) {
+  const headers = {
+    "content-type": "application/json",
+    "x-api-key": config.upstreamKey,
+    "anthropic-version": req.headers["anthropic-version"] || API_VERSION
+  };
+  // Keep Anthropic's request-header surface open: Claude Code and Claude Desktop
+  // add new anthropic-* capability headers over time. Forward them unchanged,
+  // while keeping the gateway's upstream credential under our control.
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (name.startsWith("anthropic-") && name !== "anthropic-version" && name !== "anthropic-workspace-id" && typeof value === "string") {
+      headers[name] = value;
+    }
+  }
+  const workspaceId = config.workspaceId || req.headers["anthropic-workspace-id"];
+  if (workspaceId) headers["anthropic-workspace-id"] = workspaceId;
+  return headers;
+}
+
+function getUpstreamResponseHeaders(upstream, contentType) {
+  const headers = {
+    "content-type": contentType || upstream.headers.get("content-type") || "application/json",
+    "cache-control": contentType?.includes("text/event-stream") ? "no-cache" : "no-store"
+  };
+  // Preserve Anthropic request/rate-limit metadata so compatible clients can
+  // identify requests and react correctly to provider throttling.
+  for (const name of [
+    "request-id", "retry-after", "x-should-retry", "anthropic-organization-id",
+    "anthropic-ratelimit-requests-limit", "anthropic-ratelimit-requests-remaining",
+    "anthropic-ratelimit-requests-reset", "anthropic-ratelimit-tokens-limit",
+    "anthropic-ratelimit-tokens-remaining", "anthropic-ratelimit-tokens-reset",
+    "anthropic-ratelimit-input-tokens-limit", "anthropic-ratelimit-input-tokens-remaining",
+    "anthropic-ratelimit-input-tokens-reset", "anthropic-ratelimit-output-tokens-limit",
+    "anthropic-ratelimit-output-tokens-remaining", "anthropic-ratelimit-output-tokens-reset"
+  ]) {
+    const value = upstream.headers.get(name);
+    if (value !== null) headers[name] = value;
+  }
+  for (const [name, value] of upstream.headers) {
+    if (name.toLowerCase().startsWith("anthropic-ratelimit-unified-") && !Object.hasOwn(headers, name)) {
+      headers[name] = value;
+    }
+  }
+  return headers;
+}
+
+function safeNumber(value, fallback = 0) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function onceResponseDrain(res) {
+  return new Promise(resolve => {
+    const done = () => { cleanup(); resolve(); };
+    const cleanup = () => { res.off("drain", done); res.off("close", done); res.off("error", done); };
+    res.once("drain", done);
+    res.once("close", done);
+    res.once("error", done);
+  });
+}
+
+function onceResponseClose(res) {
+  if (res.destroyed || res.writableEnded) return Promise.resolve();
+  return new Promise(resolve => res.once("close", resolve));
+}
+
+function usageInputTokenTotal(usage) {
+  const keys = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"];
+  const present = keys.some(key => Object.hasOwn(usage || {}, key));
+  if (!present) return null;
+  return keys.reduce((sum, key) => sum + safeNumber(usage?.[key]), 0);
+}
+
+async function proxyMessages(req, res, body, keyRecord) {
+  if (!config.upstreamUrl || !config.upstreamKey) {
+    return send(res, 503, { error: { type: "provider_not_configured", message: "Не добавлен API-ключ Anthropic. Открой Настройки и сохрани ключ Claude Console." } });
+  }
+  if (!body || typeof body !== "object" || !body.model) {
+    return send(res, 400, { error: { type: "invalid_request_error", message: "В запросе обязательно должно быть поле model." } });
+  }  const mapped = getModelAlias(body.model);
+  if (!mapped.upstream) {
+    return send(res, 400, { error: { type: "model_not_found", message: `Модель ${mapped.alias} не включена в Model API. Доступные ID моделей настраиваются в разделе «Настройки» и проверяются по списку провайдера.` } });
+  }
+  const limit = Number(db.settings.requestLimit || 60);
+  if (!consumeRateLimit(keyRecord.id, limit)) {
+    return send(res, 429, { error: { type: "rate_limit_error", message: `Лимит ${limit} запросов в минуту для этого ключа исчерпан.` } });
+  }
+  // Use Anthropic's official token counter where possible. If it rejects a
+  // request shape (for example, a remote MCP/server tool), reserve using the
+  // local estimate instead; actual usage from Messages still settles the pool.
+  const hourlyTokenLimit = Math.max(0, Number(db.settings.hourlyTokenLimit ?? 500_000_000));
+  const modelHourlyLimit = Number(db.settings.modelHourlyLimits?.[mapped.alias] || 0);
+  const quotaEnabled = hourlyTokenLimit > 0 || modelHourlyLimit > 0;
+  const providerInputTokens = quotaEnabled ? await countProviderInputTokens(req, body, mapped.upstream) : null;
+  const quotaReservation = reserveHourlyQuota(keyRecord.id, body, hourlyTokenLimit, mapped.alias, modelHourlyLimit, providerInputTokens);
+  if (!quotaReservation.ok) {
+    return send(res, 429, { error: { type: "rate_limit_error", message: `Недостаточно остатка часовой квоты (${quotaReservation.scope}). Использовано или зарезервировано около ${Math.floor(quotaReservation.used).toLocaleString("ru-RU")} из ${Number(quotaReservation.limit).toLocaleString("ru-RU")} токенов; для запроса требуется резерв около ${quotaReservation.reserveTokens.toLocaleString("ru-RU")} токенов.` } }, { "retry-after": String(quotaReservation.retryAfter) });
+  }
+
+  const slotError = acquireUpstreamSlot(keyRecord.id);
+  if (slotError) {
+    releaseQuotaReservation(keyRecord.id, quotaReservation.id);
+    if (slotError === "key") {
+      return send(res, 429, { error: { type: "rate_limit_error", message: `Для этого API-ключа разрешено не более ${MAX_CONCURRENT_PER_KEY} одновременных запросов.` } }, { "retry-after": "2" });
+    }
+    return send(res, 503, { error: { type: "overloaded_error", message: `Model API достиг общего лимита одновременных запросов (${MAX_CONCURRENT_UPSTREAM}). Повтори запрос позже.` } }, { "retry-after": "2" });
+  }
+
+  try {
+    // Durable write-ahead reservation: if the process exits during the
+    // provider call, this amount remains accounted for after restart.
+    await saveDb();
+  } catch (error) {
+    releaseQuotaReservation(keyRecord.id, quotaReservation.id);
+    releaseUpstreamSlot(keyRecord.id);
+    return send(res, 500, { error: { type: "internal_error", message: "Не удалось сохранить резерв часовой квоты. Запрос не отправлен поставщику." } });
+  }
+
+  const upstreamBody = { ...body, model: mapped.upstream };
+  const started = Date.now();
+  let upstream;
+  const abortController = new AbortController();
+  const abortOnClientClose = () => {
+    if (!res.writableEnded) abortController.abort(new Error("Клиент закрыл соединение"));
+  };
+  res.on("close", abortOnClientClose);
+  try {
+    try {
+      upstream = await fetch(`${config.upstreamUrl}/v1/messages`, {
+      method: "POST",
+      headers: getUpstreamRequestHeaders(req),
+      body: JSON.stringify(upstreamBody),
+      signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(10 * 60 * 1000)])
+    });
+    } catch (error) {
+      releaseQuotaReservation(keyRecord.id, quotaReservation.id);
+      await saveDb();
+      return send(res, 502, { error: { type: "upstream_error", message: `Не удалось связаться с поставщиком: ${error.message}` } });
+    }
+
+  const contentType = upstream.headers.get("content-type") || "application/json";
+  const isStream = contentType.includes("text/event-stream");
+  if (isStream) {
+    res.writeHead(upstream.status, {
+      ...getUpstreamResponseHeaders(upstream, contentType),
+      "connection": "keep-alive"
+    });
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let sawUsage = false;
+    let sseBuffer = "";
+    const decoder = new TextDecoder();
+    const captureSseUsage = block => {
+      const dataLines = block.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trim());
+      if (!dataLines.length) return;
+      const rawData = dataLines.join("\n");
+      if (rawData === "[DONE]") return;
+      try {
+        const event = JSON.parse(rawData);
+        if (event.type === "message_start" && event.message?.usage) {
+          const countedInput = usageInputTokenTotal(event.message.usage);
+          if (countedInput !== null) inputTokens = countedInput;
+          sawUsage = true;
+        }
+        if (event.type === "message_delta" && event.usage) {
+          const countedInput = usageInputTokenTotal(event.usage);
+          if (countedInput !== null) inputTokens = countedInput;
+          if (event.usage.output_tokens !== undefined) outputTokens = safeNumber(event.usage.output_tokens, outputTokens);
+          sawUsage = true;
+        }
+      } catch {
+        // Неизвестные или неполные SSE-события пропускаем, не прерывая поток.
+      }
+    };
+    let streamStatus = upstream.status;
+    let streamCompleted = false;
+    let reader = null;
+    if (upstream.body) {
+      reader = upstream.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) { streamCompleted = true; break; }
+          const chunk = Buffer.from(value);
+          if (res.destroyed || abortController.signal.aborted) break;
+          if (!res.write(chunk)) {
+            // Respect downstream backpressure instead of buffering an unlimited
+            // amount when a local client reads the stream slowly.
+            await Promise.race([onceResponseDrain(res), onceResponseClose(res)]);
+            if (res.destroyed || abortController.signal.aborted) break;
+          }
+          sseBuffer += decoder.decode(chunk, { stream: true });
+          const blocks = sseBuffer.split(/\r?\n\r?\n/);
+          sseBuffer = blocks.pop() || "";
+          for (const block of blocks) captureSseUsage(block);
+        }
+        if (streamCompleted) {
+          sseBuffer += decoder.decode();
+          if (sseBuffer.trim()) captureSseUsage(sseBuffer);
+        }
+      } catch (error) {
+        streamStatus = (res.destroyed || abortController.signal.aborted) ? 499 : 502;
+      } finally {
+        if (!streamCompleted) await reader.cancel().catch(() => {});
+      }
+    } else {
+      streamStatus = 502;
+    }
+    if (!res.destroyed && !res.writableEnded) res.end();
+    if (!streamCompleted && streamStatus === upstream.status) {
+      streamStatus = (res.destroyed || abortController.signal.aborted) ? 499 : 502;
+    }
+    const totalTokens = sawUsage ? inputTokens + outputTokens : null;
+    await recordRequest(keyRecord, mapped.alias, streamStatus, totalTokens, Date.now() - started, true, inputTokens, outputTokens, quotaReservation.id);
+    return;
+  }
+
+  const raw = await upstream.text();
+  let payload;
+  try { payload = JSON.parse(raw); } catch { payload = { raw }; }
+  const usage = payload?.usage || {};
+  const countedInput = usageInputTokenTotal(usage);
+  const inputTokens = countedInput ?? 0;
+  const outputTokens = safeNumber(usage.output_tokens);
+  const usageKnown = countedInput !== null || Object.hasOwn(usage, "output_tokens");
+  await recordRequest(keyRecord, mapped.alias, upstream.status, usageKnown ? inputTokens + outputTokens : null, Date.now() - started, false, inputTokens, outputTokens, quotaReservation.id);
+  res.writeHead(upstream.status, getUpstreamResponseHeaders(upstream, contentType));
+  res.end(raw);
+  } finally {
+    res.off("close", abortOnClientClose);
+    releaseUpstreamSlot(keyRecord.id);
+  }
+}
+
+async function recordRequest(keyRecord, model, status, totalTokens, durationMs, streaming, inputTokens = 0, outputTokens = 0, reservationId = null) {
+  const settledReservation = settleQuotaReservation(keyRecord.id, reservationId);
+  const usageKnown = totalTokens != null;
+  const successful = status >= 200 && status < 300;
+  const accountedTokens = usageKnown
+    ? Math.max(0, Number(totalTokens) || 0)
+    : successful ? Math.max(0, Number(settledReservation?.tokens) || 0) : 0;
+  const usageEvent = { keyId: keyRecord.id, model, createdAt: now(), totalTokens: accountedTokens, inputTokens, outputTokens, status, estimated: !usageKnown && successful };
+  db.usageEvents.unshift(usageEvent);
+  const usageCutoff = Date.now() - 48 * 60 * 60 * 1000;
+  db.usageEvents = db.usageEvents.filter(event => new Date(event.createdAt).getTime() >= usageCutoff).slice(0, 100_000);
+  db.requests.unshift({
+    id: crypto.randomUUID(),
+    keyId: keyRecord.id,
+    model,
+    status,
+    totalTokens: accountedTokens,
+    inputTokens,
+    outputTokens,
+    estimated: !usageKnown && successful,
+    durationMs,
+    streaming,
+    createdAt: now()
+  });
+  db.requests = db.requests.slice(0, 500);
+  keyRecord.lastUsedAt = now();
+  await saveDb();
+}
+
+async function handle(req, res) {
+  const hostHeader = String(req.headers.host || "").toLowerCase();
+  const allowedHosts = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
+  if (IS_RENDER) {
+    if (!hostHeader || !/^[a-z0-9.-]+(?::\d+)?$/i.test(hostHeader)) {
+      return send(res, 421, { error: "Недопустимый Host для Model API." });
+    }
+  } else if (hostHeader && !allowedHosts.has(hostHeader)) {
+    return send(res, 421, { error: "Недопустимый Host для локального Model API." });
+  }
+
+  const origin = req.headers.origin;
+  const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (fetchSite === "cross-site") {
+    return send(res, 403, { error: "Межсайтовый запрос заблокирован." });
+  }
+  const allowedOrigins = new Set([
+    `https://127.0.0.1:${PORT}`, `https://localhost:${PORT}`,
+    `http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`
+  ]);
+  let sameOrigin = false;
+  if (origin) {
+    try {
+      const parsedOrigin = new URL(origin);
+      sameOrigin = IS_RENDER
+        ? parsedOrigin.protocol === "https:" && parsedOrigin.host.toLowerCase() === hostHeader
+        : allowedOrigins.has(origin);
+    } catch { sameOrigin = false; }
+  }
+  if (origin && !sameOrigin) {
+    return send(res, 403, { error: "Запрос из другого источника заблокирован." });
+  }
+
+  const url = new URL(req.url, `http://${HOST}:${PORT}`);
+  const pathname = url.pathname;
+
+  // Claude Code sends this best-effort connection-warming probe to Anthropic Messages gateways.
+  // It carries no inference payload and must not require an API key.
+  if (req.method === "HEAD" && pathname === "/api/hello") {
+    res.writeHead(200, { "cache-control": "no-store", "content-length": "0" });
+    return res.end();
+  }
+
+  // Minimal health endpoint for local process checks. It intentionally omits
+  // filesystem paths, credentials, API keys, and owner-specific data.
+  if (req.method === "GET" && pathname === "/health") {
+    return send(res, 200, {
+      ok: true,
+      service: "model-api",
+      version: APP_VERSION,
+      uptimeSeconds: Math.floor(process.uptime()),
+      providerConfigured: !!(config.upstreamUrl && config.upstreamKey),
+      activeRequests: inFlightRequests
+    });
+  }
+
+  // Browser-only management API: require an explicit same-origin request for
+  // every state-changing dashboard operation. The /v1/* API remains available
+  // to Claude Code clients that authenticate with their mk_ key.
+  if (pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+    if (!origin || !sameOrigin || (fetchSite && fetchSite !== "same-origin")) {
+      return send(res, 403, { error: "Изменение настроек разрешено только из личной панели Model API." });
+    }
+    const contentType = String(req.headers["content-type"] || "").toLowerCase();
+    if (req.method !== "DELETE" && !contentType.startsWith("application/json")) {
+      return send(res, 415, { error: "Панель должна отправлять данные в формате application/json." });
+    }
+  }
+
+  // Every dashboard API route requires the owner's private admin token.
+  // The separate /v1/* routes continue to use individual mk_ API keys.
+  if (pathname.startsWith("/api/")) {
+    const supplied = String(req.headers["x-model-api-admin"] || "");
+    const a = Buffer.from(supplied);
+    const b = Buffer.from(adminToken);
+    if (!supplied || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return send(res, 401, { error: "Нужен пароль владельца Model API.", code: "ADMIN_AUTH_REQUIRED" });
+    }
+  }
+
+  if (req.method === "GET" && pathname === "/") {
+    const html = await fs.readFile(path.join(__dirname, "index.html"));
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "x-frame-options": "DENY",
+      "service-worker-allowed": "/",
+      "permissions-policy": "camera=(), microphone=(), geolocation=()",
+      "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    });
+    return res.end(html);
+  }
+  if (req.method === "GET" && ["/style.css", "/app.js", "/manifest.webmanifest", "/service-worker.js", "/icons/icon-192.png", "/icons/icon-512.png"].includes(pathname)) {    const filename = pathname.slice(1);
+    const type = filename.endsWith(".css") ? "text/css; charset=utf-8" : filename.endsWith(".js") ? "text/javascript; charset=utf-8" : filename.endsWith(".webmanifest") ? "application/manifest+json; charset=utf-8" : "image/png";
+    const content = await fs.readFile(path.join(__dirname, filename));
+    res.writeHead(200, {
+      "content-type": type,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "x-frame-options": "DENY",
+      "permissions-policy": "camera=(), microphone=(), geolocation=()",
+      "content-security-policy": "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    });
+    return res.end(content);
+  }
+
+  if (req.method === "GET" && pathname === "/v1/models") {
+    const keyRecord = findKey(getAuthToken(req));
+    if (!keyRecord) return send(res, 401, { error: { type: "authentication_error", message: "Неверный или отозванный Model API ключ." } });
+    if (!config.upstreamKey) return send(res, 503, { error: { type: "provider_not_configured", message: "Сначала добавь API-ключ Anthropic в настройках Model API." } });
+
+    // Claude Desktop on third-party inference and Claude Code gateway discovery
+    // use this endpoint. Return only models that the configured upstream actually lists.
+    try {
+      const headers = { "x-api-key": config.upstreamKey, "anthropic-version": API_VERSION };
+      if (config.workspaceId) headers["anthropic-workspace-id"] = config.workspaceId;
+      const upstream = await fetch(`${config.upstreamUrl}/v1/models?limit=1000`, {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(10_000)
+      });
+      const raw = await upstream.text();
+      if (!upstream.ok) return res.writeHead(upstream.status, getUpstreamResponseHeaders(upstream)).end(raw);
+      let payload;
+      try { payload = JSON.parse(raw); } catch { return send(res, 502, { error: { type: "upstream_error", message: "Поставщик вернул некорректный список моделей." } }); }
+      const availableIds = new Map((Array.isArray(payload.data) ? payload.data : []).filter(item => item && typeof item.id === "string").map(item => [item.id, item]));
+      const configured = [
+        { id: config.opusModel, name: "Claude Opus 5.5", description: "Long-running agentic coding and knowledge work" },
+        { id: config.fableModel, name: "Claude Fable 5.2", description: "Demanding reasoning and long-horizon agentic work" },
+        { id: config.sonnetModel, name: "Claude Sonnet 5.5", description: "Balanced speed and intelligence" },
+        { id: config.haikuModel, name: "Claude Haiku 5.5", description: "High-volume, latency-sensitive tasks" }
+      ];
+      const models = configured.flatMap(item => {
+        const providerModel = availableIds.get(item.id);
+        return providerModel ? [{
+          id: item.id,
+          type: "model",
+          display_name: providerModel.display_name || item.name,
+          description: providerModel.description || item.description
+        }] : [];
+      });
+      return send(res, 200, { object: "list", data: models, has_more: false, first_id: models[0]?.id || null, last_id: models.at(-1)?.id || null });
+    } catch (error) {
+      return send(res, 502, { error: { type: "upstream_error", message: `Не удалось получить список моделей у поставщика: ${error.message}` } });
+    }
+  }
+
+  if (req.method === "GET" && pathname === "/api/provider") {
+    return send(res, 200, {
+      configured: !!config.upstreamKey,
+      url: config.upstreamUrl,
+      opusModel: config.opusModel,
+      fableModel: config.fableModel,
+      sonnetModel: config.sonnetModel,
+      haikuModel: config.haikuModel,
+      modelIds: currentModelIds(),
+      keyHint: config.upstreamKey ? `${config.upstreamKey.slice(0, 7)}…` : null,
+      workspaceId: config.workspaceId || ""
+    });
+  }
+
+  if (req.method === "PUT" && pathname === "/api/provider") {
+    const body = await readBody(req);
+    const apiKey = String(body.apiKey || "").trim();
+    const workspaceId = String(body.workspaceId || "").trim();
+    if (!apiKey.startsWith("sk-ant-") || apiKey.length < 20) {
+      return send(res, 400, { error: "Введи действительный ключ Anthropic, начинающийся с sk-ant-." });
+    }
+    if (workspaceId && !/^wrkspc_[A-Za-z0-9]+$/.test(workspaceId)) {
+      return send(res, 400, { error: "Workspace ID должен начинаться с wrkspc_." });
+    }
+    let modelIds;
+    try { modelIds = normalizeModelIds(body.modelIds || currentModelIds()); }
+    catch (error) { return send(res, error.status || 400, { error: error.message }); }
+    const provider = { apiKey, workspaceId, url: "https://api.anthropic.com", modelIds, updatedAt: now() };
+    await writeProviderConfig(provider);
+    config.upstreamUrl = provider.url;
+    config.upstreamKey = apiKey;
+    config.workspaceId = workspaceId;
+    if (!process.env.MODEL_API_OPUS_MODEL) config.opusModel = modelIds.opus;
+    if (!process.env.MODEL_API_FABLE_MODEL) config.fableModel = modelIds.fable;
+    if (!process.env.MODEL_API_SONNET_MODEL) config.sonnetModel = modelIds.sonnet;
+    if (!process.env.MODEL_API_HAIKU_MODEL) config.haikuModel = modelIds.haiku;
+    providerTest = null;
+    return send(res, 200, { ok: true, configured: true, keyHint: `${apiKey.slice(0, 7)}…`, workspaceId, modelIds: currentModelIds() });
+  }
+
+  if (req.method === "PUT" && pathname === "/api/model-ids") {
+    const body = await readBody(req);
+    let modelIds;
+    try { modelIds = normalizeModelIds(body.modelIds || {}); }
+    catch (error) { return send(res, error.status || 400, { error: error.message }); }
+    let existing = {};
+    try { existing = JSON.parse(await fs.readFile(PROVIDER_FILE, "utf8")); } catch {}
+    const provider = { ...existing, url: existing.url || config.upstreamUrl, workspaceId: existing.workspaceId || config.workspaceId, modelIds, updatedAt: now() };
+    if (!provider.apiKey) delete provider.apiKey;
+    await writeProviderConfig(provider);
+    if (!process.env.MODEL_API_OPUS_MODEL) config.opusModel = modelIds.opus;
+    if (!process.env.MODEL_API_FABLE_MODEL) config.fableModel = modelIds.fable;
+    if (!process.env.MODEL_API_SONNET_MODEL) config.sonnetModel = modelIds.sonnet;
+    if (!process.env.MODEL_API_HAIKU_MODEL) config.haikuModel = modelIds.haiku;
+    providerTest = null;
+    return send(res, 200, { ok: true, modelIds: currentModelIds() });
+  }
+
+  if (req.method === "DELETE" && pathname === "/api/provider") {
+    await fs.rm(PROVIDER_FILE, { force: true });
+    config.upstreamKey = process.env.MODEL_API_UPSTREAM_KEY || "";
+    config.workspaceId = process.env.MODEL_API_UPSTREAM_WORKSPACE_ID || "";
+    if (!process.env.MODEL_API_OPUS_MODEL) config.opusModel = "claude-opus-5-5";
+    if (!process.env.MODEL_API_FABLE_MODEL) config.fableModel = "claude-fable-5-2";
+    if (!process.env.MODEL_API_SONNET_MODEL) config.sonnetModel = "claude-sonnet-5-5";
+    if (!process.env.MODEL_API_HAIKU_MODEL) config.haikuModel = "claude-haiku-5-5";
+    providerTest = null;
+    return send(res, 200, { ok: true, configured: !!config.upstreamKey });
+  }
+
+  if (req.method === "GET" && pathname === "/api/status") {
+    return send(res, 200, {
+      ok: true,
+      version: APP_VERSION,
+      providerConfigured: !!(config.upstreamUrl && config.upstreamKey),
+      providerVerified: !!providerTest?.ok,
+      providerTest,
+      models: {
+        opus: !!config.opusModel,
+        fable: !!config.fableModel,
+        sonnet: !!config.sonnetModel,
+        haiku: !!config.haikuModel,
+        opusName: config.opusModel ? "Claude Opus 5.5 → " + config.opusModel : "Не настроена",
+        fableName: config.fableModel ? "Claude Fable 5.2 → " + config.fableModel : "Не настроена",
+        sonnetName: config.sonnetModel ? "Claude Sonnet 5.5 → " + config.sonnetModel : "Не настроена",
+        haikuName: config.haikuModel ? "Claude Haiku 5.5 → " + config.haikuModel : "Не настроена",
+        opusModelId: config.opusModel,
+        fableModelId: config.fableModel,
+        sonnetModelId: config.sonnetModel,
+        haikuModelId: config.haikuModel
+      },
+      requestLimit: db.settings.requestLimit,
+      hourlyTokenLimit: db.settings.hourlyTokenLimit ?? 500_000_000,
+      modelHourlyLimits: db.settings.modelHourlyLimits || {},
+      inFlightRequests,
+      maxConcurrentRequests: MAX_CONCURRENT_UPSTREAM,
+      maxConcurrentRequestsPerKey: MAX_CONCURRENT_PER_KEY,
+      activeRequestsByKey: Object.fromEntries(inFlightByKey),
+      reservedTokensByKey: Object.fromEntries([...quotaReservations.entries()].map(([keyId, items]) => [keyId, [...items.values()].reduce((sum, item) => sum + item.tokens, 0)])),
+      quotaMode: "rolling-hour-durable-reservation-provider-counting-with-estimate-fallback",
+      quotaScope: "installation-wide-all-api-keys-and-models",
+      hourlyUsageTokens: db.usageEvents.filter(event => new Date(event.createdAt).getTime() >= Date.now() - 60 * 60 * 1000).reduce((sum, event) => sum + Number(event.totalTokens || 0), 0),
+      reservedTokensTotal: [...quotaReservations.values()].reduce((sum, items) => sum + [...items.values()].filter(item => item.createdAt >= Date.now() - 60 * 60 * 1000).reduce((subtotal, item) => subtotal + item.tokens, 0), 0),
+      pendingQuotaReservations: db.pendingQuotaReservations.length,
+      dataLocation: DATA_FILE
+    });
+  }
+
+  if (req.method === "GET" && pathname === "/api/diagnostics") {
+    const checks = [];
+    const add = (id, label, ok, detail) => checks.push({ id, label, status: ok ? "ok" : "warning", detail });
+    const keyHashesValid = db.keys.every(item => typeof item.hash === "string" && /^[a-f0-9]{64}$/i.test(item.hash));
+    const reservationsValid = db.pendingQuotaReservations.every(item =>
+      item && typeof item.id === "string" && typeof item.keyId === "string" &&
+      Number.isFinite(Number(item.tokens)) && Number(item.tokens) > 0 &&
+      Number.isFinite(Number(item.createdAt))
+    );
+    const modelIdsValid = Object.values(currentModelIds()).every(value => /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value));
+    add("server", IS_RENDER ? "Облачный сервер Render" : "Локальный сервер", true, `Версия ${APP_VERSION}; привязка ${HOST}:${PORT}.`);
+    add("storage", "Локальная база данных", !!db && Array.isArray(db.keys) && Array.isArray(db.requests) && Array.isArray(db.usageEvents), "Структура базы данных загружена.");
+    add("key-hashes", "Хранение Model API ключей", keyHashesValid, keyHashesValid ? "Сохранены SHA-256-хеши, открытые ключи не хранятся." : "Обнаружена некорректная запись ключа.");
+    add("reservations", "Резервы квоты", reservationsValid, reservationsValid ? `${db.pendingQuotaReservations.length} сохранённых резервов.` : "Есть некорректные резервы; проверь базу данных.");
+    add("model-ids", "ID моделей", modelIdsValid, modelIdsValid ? "Формат ID моделей корректен." : "Один или несколько ID моделей имеют неверный формат.");
+    add("provider", "Подключение поставщика", !!config.upstreamKey, config.upstreamKey ? "Ключ поставщика сохранён; доступ проверяется отдельно." : "API-ключ поставщика ещё не добавлен.");
+    add("https", IS_RENDER ? "HTTPS на Render" : "Локальный HTTPS", IS_RENDER || !!tlsOptions, IS_RENDER ? "HTTPS завершается на защищённом прокси Render." : tlsOptions ? "HTTPS включён для локального подключения." : "HTTPS не активен. На Windows Claude Code может отказаться подключаться по HTTP.");
+    add("quota", "Общая часовая квота", Number.isSafeInteger(Number(db.settings.hourlyTokenLimit)) && Number(db.settings.hourlyTokenLimit) >= 0, `Текущий лимит: ${Number(db.settings.hourlyTokenLimit ?? 500_000_000).toLocaleString("ru-RU")} токенов/час.`);
+    const failed = checks.filter(item => item.status !== "ok");
+    return send(res, 200, {
+      ok: failed.length === 0,
+      version: APP_VERSION,
+      checkedAt: now(),
+      summary: { passed: checks.length - failed.length, warnings: failed.length, total: checks.length },
+      checks
+    });
+  }
+
+  if (req.method === "POST" && pathname === "/api/keys") {
+    const body = await readBody(req);
+    const token = randomToken();
+    const item = { id: crypto.randomUUID(), name: String(body.name || "Мой ключ").slice(0, 60), prefix: token.slice(0, 10), hash: sha256(token), createdAt: now(), revoked: false };
+    db.keys.unshift(item);
+    await saveDb();
+    return send(res, 201, { key: token, item: publicKey(item) });
+  }
+
+  if (req.method === "GET" && pathname === "/api/keys") {
+    return send(res, 200, { keys: db.keys.map(publicKey) });
+  }
+
+  const rotateMatch = pathname.match(/^\/api\/keys\/([^/]+)\/rotate$/);
+  if (req.method === "POST" && rotateMatch) {
+    const oldItem = db.keys.find(k => k.id === rotateMatch[1]);
+    if (!oldItem || oldItem.revoked) return send(res, 404, { error: "Активный ключ не найден" });
+    const token = randomToken();
+    const replacement = {
+      id: crypto.randomUUID(),
+      name: oldItem.name,
+      prefix: token.slice(0, 10),
+      hash: sha256(token),
+      createdAt: now(),
+      revoked: false
+    };
+    oldItem.revoked = true;
+    oldItem.revokedAt = now();
+    db.keys.unshift(replacement);
+    await saveDb();
+    return send(res, 201, { key: token, item: publicKey(replacement), revokedKeyId: oldItem.id });
+  }
+
+  const keyMatch = pathname.match(/^\/api\/keys\/([^/]+)$/);
+  if (req.method === "DELETE" && keyMatch) {
+    const item = db.keys.find(k => k.id === keyMatch[1]);
+    if (!item) return send(res, 404, { error: "Ключ не найден" });
+    item.revoked = true;
+    item.revokedAt = now();
+    await saveDb();
+    return send(res, 200, { ok: true });
+  }
+
+  if (req.method === "GET" && pathname === "/api/usage") {
+    const since = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const recent = db.requests.filter(r => new Date(r.createdAt).getTime() >= since);
+    const hourSince = Date.now() - 60 * 60 * 1000;
+    const hourly = db.usageEvents.filter(r => new Date(r.createdAt).getTime() >= hourSince);
+    const total = recent.reduce((sum, r) => sum + (r.totalTokens || 0), 0);
+    const input = recent.reduce((sum, r) => sum + (r.inputTokens || 0), 0);
+    const output = recent.reduce((sum, r) => sum + (r.outputTokens || 0), 0);
+    const hourlyTokens = hourly.reduce((sum, r) => sum + (r.totalTokens || 0), 0);
+    // Model breakdown is calculated from persisted usage events, not from the
+    // truncated request-history list, so totals remain consistent per model.
+    const modelStats = new Map();
+    for (const event of db.usageEvents) {
+      const timestamp = new Date(event.createdAt).getTime();
+      if (!Number.isFinite(timestamp) || timestamp < since) continue;
+      const model = String(event.model || "unknown");
+      let item = modelStats.get(model);
+      if (!item) {
+        item = { model, requests: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, hourlyTokens: 0, estimatedRequests: 0 };
+        modelStats.set(model, item);
+      }
+      item.requests += 1;
+      item.totalTokens += Number(event.totalTokens || 0);
+      item.inputTokens += Number(event.inputTokens || 0);
+      item.outputTokens += Number(event.outputTokens || 0);
+      if (timestamp >= hourSince) item.hourlyTokens += Number(event.totalTokens || 0);
+      if (event.estimated) item.estimatedRequests += 1;
+    }
+    const byModel = [...modelStats.values()].sort((a, b) => b.totalTokens - a.totalTokens);
+    // Build 24 closed, hour-aligned buckets for a stable chart and model comparison.
+    const currentHour = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+    const hourlySeries = Array.from({ length: 24 }, (_, index) => ({
+      hour: new Date(currentHour - (23 - index) * 3_600_000).toISOString(),
+      totalTokens: 0,
+      byModel: {}
+    }));
+    const seriesStart = currentHour - 23 * 3_600_000;
+    for (const event of db.usageEvents) {
+      const timestamp = new Date(event.createdAt).getTime();
+      if (!Number.isFinite(timestamp) || timestamp < seriesStart || timestamp >= currentHour + 3_600_000) continue;
+      const bucketIndex = Math.floor(timestamp / 3_600_000) - Math.floor(seriesStart / 3_600_000);
+      const bucket = hourlySeries[bucketIndex];
+      if (!bucket) continue;
+      const tokens = Math.max(0, Number(event.totalTokens || 0));
+      const model = String(event.model || "unknown");      bucket.totalTokens += tokens;
+      bucket.byModel[model] = (bucket.byModel[model] || 0) + tokens;
+    }
+    const daySince = Date.now() - 24 * 60 * 60 * 1000;
+    const byModel24h = {};
+    for (const event of db.usageEvents) {
+      const timestamp = new Date(event.createdAt).getTime();
+      if (!Number.isFinite(timestamp) || timestamp < daySince) continue;
+      const model = String(event.model || "unknown");
+      byModel24h[model] = (byModel24h[model] || 0) + Math.max(0, Number(event.totalTokens || 0));
+    }
+    const hourlyQuotaLimit = Math.max(0, Number(db.settings.hourlyTokenLimit ?? 500_000_000));
+    const reservationCutoff = Date.now() - 60 * 60 * 1000;
+    let hourlyReservedTokens = 0;
+    for (const reservations of quotaReservations.values()) {
+      for (const reservation of reservations.values()) {
+        if (reservation.createdAt >= reservationCutoff) hourlyReservedTokens += Number(reservation.tokens || 0);
+      }
+    }
+    const hourlyCommittedTokens = hourlyTokens + hourlyReservedTokens;
+    const hourlyRemainingTokens = hourlyQuotaLimit > 0 ? Math.max(0, hourlyQuotaLimit - hourlyCommittedTokens) : null;
+    const hourlyPercent = hourlyQuotaLimit > 0 ? Math.min(100, hourlyCommittedTokens / hourlyQuotaLimit * 100) : 0;
+    return send(res, 200, { totalTokens: total, inputTokens: input, outputTokens: output, requests: recent.length, hourlyTokens, hourlyReservedTokens, hourlyCommittedTokens, hourlyQuotaLimit, hourlyRemainingTokens, hourlyPercent, quotaScope: "installation-wide-all-api-keys-and-models", quotaCountMode: "provider-token-counting-with-local-estimate-fallback", byModel, byModel24h, hourlySeries, modelStatsWindowHours: 48, history: recent.slice(0, 100), note: "Общая скользящая часовая квота — единый пул всей локальной установки: все API-ключи mk_ и все модели расходуют один лимит. Перед запросом шлюз использует официальный Anthropic count_tokens для подсчёта входных данных, если он поддерживает форму запроса; иначе применяется локальная оценка. К входным токенам добавляется max_tokens как резерв выходных токенов. После ответа резерв заменяется фактическим usage, включая кэшированные входные токены. Незавершённые резервы сохраняются на диске и восстанавливаются после перезапуска. Это программный локальный ограничитель, а не лимит или гарантия пропускной способности Anthropic." });
+  }
+
+  if (req.method === "GET" && pathname === "/api/usage/history") {
+    const daysRaw = Number(url.searchParams.get("days") || 30);
+    const days = [1, 7, 30].includes(daysRaw) ? daysRaw : 30;
+    const limitRaw = Number(url.searchParams.get("limit") || 50);
+    const offsetRaw = Number(url.searchParams.get("offset") || 0);
+    const limit = Number.isInteger(limitRaw) ? Math.max(1, Math.min(500, limitRaw)) : 50;
+    const offset = Number.isInteger(offsetRaw) ? Math.max(0, Math.min(500, offsetRaw)) : 0;
+    const model = String(url.searchParams.get("model") || "").slice(0, 128);
+    const statusRaw = String(url.searchParams.get("status") || "");
+    const status = /^(?:[1-5]\d\d)$/.test(statusRaw) ? Number(statusRaw) : null;
+    const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+    const filtered = db.requests.filter(item => {
+      const timestamp = new Date(item.createdAt).getTime();
+      return Number.isFinite(timestamp) && timestamp >= cutoff &&
+        (!model || item.model === model) && (status === null || Number(item.status) === status);
+    });
+    return send(res, 200, {
+      items: filtered.slice(offset, offset + limit),
+      total: filtered.length,
+      limit,
+      offset,
+      days,
+      retainedMaximum: 500,
+      note: "История ограничена последними 500 запросами, которые хранит локальная база. Фильтр не меняет квоты и учёт токенов."
+    });
+  }
+
+  if (req.method === "GET" && pathname === "/api/settings") {
+    return send(res, 200, { requestLimit: db.settings.requestLimit, hourlyTokenLimit: db.settings.hourlyTokenLimit ?? 500_000_000, modelHourlyLimits: db.settings.modelHourlyLimits || {}, quotaScope: "installation-wide-all-api-keys-and-models" });
+  }
+  if (req.method === "PUT" && pathname === "/api/settings") {
+    const body = await readBody(req);
+    const value = Math.max(1, Math.min(600, Math.floor(safeNumber(body.requestLimit, 60))));
+    const hourlyTokenLimit = Math.max(0, Math.min(10_000_000_000, Math.floor(safeNumber(body.hourlyTokenLimit, 500_000_000))));
+    const rawModelLimits = body.modelHourlyLimits && typeof body.modelHourlyLimits === "object" ? body.modelHourlyLimits : {};
+    const modelHourlyLimits = {};
+    for (const modelName of ["Claude Opus 5.5", "Claude Fable 5.2", "Claude Sonnet 5.5", "Claude Haiku 5.5"]) {
+      const requested = Number(rawModelLimits[modelName] ?? db.settings.modelHourlyLimits?.[modelName] ?? 0);
+      modelHourlyLimits[modelName] = Number.isSafeInteger(requested) ? Math.max(0, Math.min(10_000_000_000, requested)) : 0;
+    }
+    db.settings.requestLimit = value;
+    db.settings.hourlyTokenLimit = hourlyTokenLimit;
+    db.settings.modelHourlyLimits = modelHourlyLimits;
+    await saveDb();
+    return send(res, 200, { requestLimit: value, hourlyTokenLimit, modelHourlyLimits, quotaScope: "installation-wide-all-api-keys-and-models" });
+  }
+
+  if (req.method === "POST" && pathname === "/api/test") {
+    if (!config.upstreamUrl || !config.upstreamKey) {
+      providerTest = { ok: false, checkedAt: now(), models: [], message: "Сначала добавь API-ключ Anthropic." };
+      return send(res, 200, providerTest);
+    }
+
+    // Use the non-generative Models API: this checks credential/endpoint access
+    // without creating a message or consuming model output tokens.
+    const started = Date.now();
+    try {
+      const headers = {
+        "x-api-key": config.upstreamKey,
+        "anthropic-version": API_VERSION
+      };
+      if (config.workspaceId) headers["anthropic-workspace-id"] = config.workspaceId;
+      const response = await fetch(`${config.upstreamUrl}/v1/models?limit=1000`, {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(15_000)
+      });
+      const raw = await response.text();
+      let payload = {};
+      try { payload = raw ? JSON.parse(raw) : {}; } catch { payload = {}; }
+      if (!response.ok) {
+        const upstreamMessage = payload?.error?.message || payload?.message || `HTTP ${response.status}`;
+        const hints = {
+          400: "Проверь параметры запроса и версию API.",
+          401: "API-ключ неверный, отозван или истёк.",
+          402: "Проверь оплату и биллинг провайдера.",
+          403: "У ключа нет доступа к списку моделей или рабочей области.",
+          404: "Провайдер не поддерживает endpoint GET /v1/models.",
+          429: "Достигнут лимит запросов провайдера.",
+          529: "Провайдер временно перегружен. Попробуй позже."
+        };
+        providerTest = {
+          ok: false,
+          checkedAt: now(),
+          durationMs: Date.now() - started,
+          checkedEndpoint: "GET /v1/models",
+          billableGeneration: false,
+          models: [],
+          status: response.status,
+          requestId: response.headers.get("request-id") || payload?.request_id || null,
+          message: `${upstreamMessage}${hints[response.status] ? " " + hints[response.status] : ""}`
+        };
+        return send(res, 200, providerTest);
+      }
+
+      const availableIds = new Set((Array.isArray(payload.data) ? payload.data : []).map(item => String(item?.id || "")));
+      const targets = [
+        { id: config.opusModel, name: "Claude Opus 5.5" },
+        { id: config.fableModel, name: "Claude Fable 5.2" },
+        { id: config.sonnetModel, name: "Claude Sonnet 5.5" },
+        { id: config.haikuModel, name: "Claude Haiku 5.5" }
+      ];
+      const results = targets.map(model => ({
+        id: model.id,
+        name: model.name,
+        ok: availableIds.has(model.id),
+        status: response.status,
+        message: availableIds.has(model.id)
+          ? "Модель присутствует в списке моделей провайдера; генерация ещё не проверялась."
+          : "Модель не найдена в списке провайдера. Проверь её ID и права доступа."
+      }));
+      providerTest = {
+        ok: results.every(item => item.ok),
+        checkedAt: now(),
+        durationMs: Date.now() - started,
+        checkedEndpoint: "GET /v1/models",
+        billableGeneration: false,
+        availableModelCount: availableIds.size,
+        models: results,
+        message: "Проверен список моделей через GET /v1/models. Генерирующие запросы не отправлялись и токены ответа не расходовались. Наличие модели в списке не гарантирует успешную генерацию."
+      };
+      return send(res, 200, providerTest);
+    } catch (error) {
+      providerTest = {
+        ok: false,
+        checkedAt: now(),
+        durationMs: Date.now() - started,
+        checkedEndpoint: "GET /v1/models",
+        billableGeneration: false,
+        models: [],
+        message: `Не удалось связаться с провайдером: ${error.message}`
+      };
+      return send(res, 200, providerTest);
+    }
+  }
+
+  if (req.method === "POST" && pathname === "/v1/messages/count_tokens") {
+    const token = getAuthToken(req);
+    const keyRecord = findKey(token);
+    if (!keyRecord) return send(res, 401, { error: { type: "authentication_error", message: "Неверный или отозванный Model API ключ." } });
+    if (!config.upstreamKey) return send(res, 503, { error: { type: "provider_not_configured", message: "Не добавлен API-ключ Anthropic." } });
+    const body = await readBody(req);
+    if (!body || typeof body !== "object" || !body.model) {
+      return send(res, 400, { error: { type: "invalid_request_error", message: "В запросе обязательно должно быть поле model." } });
+    }
+    const mapped = getModelAlias(body.model);
+    if (!mapped.upstream) {
+      return send(res, 400, { error: { type: "model_not_found", message: `Модель ${mapped.alias} не включена в Model API.` } });
+    }
+    const requestLimit = Number(db.settings.requestLimit || 60);
+    if (!consumeRateLimit(keyRecord.id, requestLimit)) {
+      return send(res, 429, { error: { type: "rate_limit_error", message: `Лимит ${requestLimit} запросов в минуту для этого ключа исчерпан.` } });
+    }
+    const slotError = acquireUpstreamSlot(keyRecord.id);
+    if (slotError === "key") {
+      return send(res, 429, { error: { type: "rate_limit_error", message: `Для этого API-ключа разрешено не более ${MAX_CONCURRENT_PER_KEY} одновременных запросов.` } }, { "retry-after": "2" });
+    }
+    if (slotError === "global") {
+      return send(res, 503, { error: { type: "overloaded_error", message: `Model API достиг общего лимита одновременных запросов (${MAX_CONCURRENT_UPSTREAM}). Повтори запрос позже.` } }, { "retry-after": "2" });
+    }
+    const abortController = new AbortController();
+    const abortOnClientClose = () => {
+      if (!res.writableEnded) abortController.abort(new Error("Клиент закрыл соединение"));
+    };
+    res.on("close", abortOnClientClose);
+    try {
+      const upstream = await fetch(`${config.upstreamUrl}/v1/messages/count_tokens`, {
+        method: "POST",
+        headers: getUpstreamRequestHeaders(req),
+        body: JSON.stringify({ ...body, model: mapped.upstream }),
+        signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(30_000)])
+      });
+      const raw = await upstream.text();
+      return res.writeHead(upstream.status, getUpstreamResponseHeaders(upstream)).end(raw);
+    } catch (error) {
+      return send(res, 502, { error: { type: "upstream_error", message: `Не удалось посчитать токены: ${error.message}` } });
+    } finally {
+      res.off("close", abortOnClientClose);
+      releaseUpstreamSlot(keyRecord.id);
+    }
+  }
+
+  if (req.method === "POST" && pathname === "/v1/messages") {
+    const token = getAuthToken(req);
+    const keyRecord = findKey(token);
+    if (!keyRecord) return send(res, 401, { error: { type: "authentication_error", message: "Неверный или отозванный Model API ключ." } });
+    const body = await readBody(req);
+    return proxyMessages(req, res, body, keyRecord);
+  }
+
+  return send(res, 404, { error: "Маршрут не найден" });
+}
+
+await loadDb();
+const tlsOptions = await loadTlsOptions();
+const requestHandler = (req, res) => {
+  if (IS_RENDER) res.setHeader("strict-transport-security", "max-age=31536000; includeSubDomains");
+  handle(req, res).catch(error => {
+    if (!res.headersSent) send(res, error.status || 500, { error: error.message || "Внутренняя ошибка сервера" });
+    else res.destroy();
+  });
+};
+const server = tlsOptions ? https.createServer(tlsOptions, requestHandler) : http.createServer(requestHandler);
+// Explicit timeouts prevent idle or slow clients from holding sockets forever.
+server.requestTimeout = 10 * 60 * 1000;
+server.headersTimeout = 60_000;
+server.keepAliveTimeout = 5_000;
+server.maxRequestsPerSocket = 1_000;
+const protocol = IS_RENDER ? "https" : tlsOptions ? "https" : "http";
+const dashboardUrl = IS_RENDER && process.env.RENDER_EXTERNAL_URL ? process.env.RENDER_EXTERNAL_URL : `${protocol}://${IS_RENDER ? "localhost" : HOST}:${PORT}`;
+server.on("error", error => {
+  if (error.code === "EADDRINUSE") {
+    console.error(`Порт ${PORT} уже занят. Закрой другой экземпляр Model API или запусти с другим портом: set PORT=8788`);
+  } else if (error.code === "EACCES") {
+    console.error(`Нет разрешения использовать порт ${PORT}. Выбери другой порт через переменную PORT.`);
+  } else {
+    console.error("Ошибка HTTP-сервера:", error);
+  }
+  process.exitCode = 1;
+});
+server.listen(PORT, HOST, () => {
+  console.log(`Model API ${APP_VERSION} запущен: ${dashboardUrl}`);
+  console.log(IS_RENDER ? "Режим: личный облачный сервер Render; панель защищена паролем владельца." : "Режим: личный локальный сервер одного владельца (доступ только с этого компьютера).");
+  console.log(`Данные: ${DATA_FILE}`);
+  console.log(`Максимум одновременных запросов к поставщику: ${MAX_CONCURRENT_UPSTREAM}`);
+  if (IS_RENDER) console.log("HTTPS предоставляется платформой Render; приложение принимает трафик через защищённый прокси.");
+  else if (tlsOptions) console.log("Локальный HTTPS включён; сертификат добавлен в доверенные корневые сертификаты текущего пользователя Windows.");
+  else if (process.platform === "win32") console.log("ВНИМАНИЕ: HTTPS не настроен. Claude Code может отказаться подключаться по HTTP.");
+  if (!config.upstreamUrl || !config.upstreamKey) console.log("Поставщик не настроен. Панель доступна, проксирование пока отключено.");
+  if (process.platform === "win32" && process.env.MODEL_API_NO_BROWSER !== "1") {
+    const opener = spawn("cmd.exe", ["/d", "/s", "/c", "start", "", dashboardUrl], { detached: true, stdio: "ignore", windowsHide: true });
+    opener.unref();
+  }
+});
