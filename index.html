@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111110">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon-192.png">
+  <title>Model API 2.0.0 — Control Center</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">M</div>
+        <div>
+          <strong>Model API</strong>
+          <small>CONTROL CENTER</small>
+        </div>
+      </div>
+
+      <div class="side-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
+      <nav class="nav">
+        <button class="nav-item active" data-page="overview"><span>◫</span> Обзор</button>
+        <button class="nav-item" data-page="keys"><span>⌘</span> API-ключи</button>
+        <button class="nav-item" data-page="models"><span>◇</span> Модели</button>
+        <button class="nav-item" data-page="usage"><span>▥</span> Использование</button>
+        <button class="nav-item" data-page="claude"><span>⌁</span> Claude Desktop</button>
+        <button class="nav-item" data-page="settings"><span>⚙</span> Настройки</button>
+      </nav>
+
+      <div class="sidebar-bottom">
+        <div class="local-pill"><i></i><span>Личный сервер</span><b>HTTPS</b></div>
+        <div class="profile">
+          <div class="avatar">U</div>
+          <div>
+            <strong>Личное пространство</strong>
+            <small>Только этот компьютер</small>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="breadcrumb">Workspace <span>/</span> <b id="crumb">Обзор</b></div>
+        <div class="top-actions">
+          <span class="status-dot"></span>
+          <span id="server-status">Проверка сервера…</span>
+          <button class="icon-button" id="refresh" title="Обновить">↻</button>
+        </div>
+      </header>
+
+      <section class="page active" id="page-overview">
+        <div class="page-heading">
+          <div>
+            <div class="eyebrow">ПАНЕЛЬ УПРАВЛЕНИЯ</div>
+            <h1>Добро пожаловать в Model API</h1>
+            <p>Управляй ключами, моделями и подключением к Claude Code в одном месте.</p>
+          </div>
+          <button class="primary" data-goto="keys">＋ Создать API-ключ</button>
+        </div>
+
+        <div class="notice warning" id="provider-notice">
+          <span class="notice-icon">!</span>
+          <div>
+            <strong>Anthropic API пока не подключён</strong>
+            <p>Панель и ключи Model API готовы к настройке. Для настоящих ответов моделей нужно указать API-ключ Anthropic из Claude Console.</p>
+          </div>
+          <button class="text-button" data-goto="settings">Настроить →</button>
+        </div>
+
+        <div class="stats-grid">
+          <article class="stat-card">
+            <div class="stat-top"><span>Токены за 30 дней</span><span class="stat-icon">◈</span></div>
+            <strong id="stat-tokens">0</strong>
+            <small>По данным ответов API</small>
+          </article>
+          <article class="stat-card">
+            <div class="stat-top"><span>Запросы за 30 дней</span><span class="stat-icon">↗</span></div>
+            <strong id="stat-requests">0</strong>
+            <small>Сохранённая история запросов</small>
+          </article>
+          <article class="stat-card">
+            <div class="stat-top"><span>Активные ключи</span><span class="stat-icon">⌘</span></div>
+            <strong id="stat-keys">0</strong>
+            <small>Ключи Model API</small>
+          </article>
+          <article class="stat-card">
+            <div class="stat-top"><span>Поставщик</span><span class="stat-icon">◎</span></div>
+            <strong class="stat-word" id="stat-provider">Не настроен</strong>
+            <small>Anthropic Messages API</small>
+          </article>
+        </div>
+
+        <div class="content-grid">
+          <article class="panel">
+            <div class="panel-head">
+              <div><h2>Подключение моделей</h2><p>Оригинальные модели Anthropic</p></div>
+              <button class="subtle-button" data-goto="models">Все модели →</button>
+            </div>
+            <div class="model-row">
+              <div class="model-symbol">A</div>
+              <div class="model-info"><strong>Claude Opus 5.5</strong><small id="opus-state">Поставщик не настроен</small></div>
+              <span class="tag pending" id="opus-tag">Ожидает</span>
+            </div>
+            <div class="model-row">
+              <div class="model-symbol orange">F</div>
+              <div class="model-info"><strong>Claude Fable 5.2</strong><small id="fable-state">Поставщик не настроен</small></div>
+              <span class="tag pending" id="fable-tag">Ожидает</span>
+            </div>
+            <div class="model-row">
+              <div class="model-symbol">S</div>
+              <div class="model-info"><strong>Claude Sonnet 5.5</strong><small id="sonnet-state">Поставщик не настроен</small></div>
+              <span class="tag pending" id="sonnet-tag">Ожидает</span>
+            </div>
+            <div class="model-row">
+              <div class="model-symbol orange">H</div>
+              <div class="model-info"><strong>Claude Haiku 5.5</strong><small id="haiku-state">Поставщик не настроен</small></div>
+              <span class="tag pending" id="haiku-tag">Ожидает</span>
+            </div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div><h2>Быстрый старт</h2><p>Подключение официальных моделей Claude</p></div>
+            </div>
+            <div class="step"><b>01</b><div><strong>Создай API-ключ</strong><small>Сгенерируй личный ключ доступа</small></div></div>
+            <div class="step"><b>02</b><div><strong>Подключи поставщика</strong><small>Добавь API-ключ Anthropic в настройках</small></div></div>
+            <div class="step"><b>03</b><div><strong>Настрой Claude Code</strong><small>Скопируй конфигурацию подключения</small></div></div>
+          </article>
+        </div>
+
+        <article class="panel history-panel">
+          <div class="panel-head">
+            <div><h2>Последние запросы</h2><p>Недавняя активность API</p></div>
+            <button class="subtle-button" data-goto="usage">История →</button>
+          </div>
+          <div id="recent-history" class="empty-state">Запросов пока нет</div>
+        </article>
+
+        <article class="panel diagnostics-panel">
+          <div class="panel-head">
+            <div>
+              <h2>Самодиагностика Model API</h2>
+              <p>Автоматическая проверка сервера, базы данных, ключей и квоты без генерации текста.</p>
+            </div>
+            <button class="secondary" id="refresh-diagnostics" type="button">Проверить снова</button>
+          </div>
+          <div id="diagnostics-list" class="diagnostics-list">Проверка запускается…</div>
+        </article>
+
+        <div class="footnote">Цель проекта: 500 млн токенов/час. Это не лимит Anthropic и не гарантированная скорость API.</div>
+      </section>
+
+      <section class="page" id="page-keys">
+        <div class="page-heading">
+          <div><div class="eyebrow">ДОСТУП И БЕЗОПАСНОСТЬ</div><h1>API-ключи</h1><p>Создавай и отзывай ключи доступа к шлюзу.</p></div>
+          <button class="primary" id="create-key">＋ Создать ключ</button>
+        </div>
+        <div class="notice info">
+          <span class="notice-icon">i</span>
+          <div><strong>Безопасное хранение</strong><p>Сохраняется только SHA-256-хеш ключа. Полный секрет показывается один раз при создании.</p></div>
+        </div>
+        <article class="panel">
+          <div class="panel-head"><div><h2>Твои ключи</h2><p>Отозванные ключи больше не работают</p></div></div>
+          <div id="keys-list" class="empty-state">Загрузка…</div>
+        </article>
+      </section>
+
+      <section class="page" id="page-models">
+        <div class="page-heading">
+          <div><div class="eyebrow">МАРШРУТИЗАЦИЯ</div><h1>Модели</h1><p>Используются настраиваемые ID моделей поставщика.</p></div>
+        </div>
+        <div class="notice warning">
+          <span class="notice-icon">!</span>
+          <div><strong>Оригинальные модели Anthropic</strong><p>ID моделей проверяются по списку, который возвращает твой поставщик. Сохранение API-ключа ещё не подтверждает доступ к моделям — используй кнопку проверки подключения.</p></div>
+        </div>
+        <div class="model-cards">
+          <article class="panel model-card">
+            <div class="model-symbol large">A</div><h2>Claude Opus 5.5</h2>
+            <p>Для сложного агентного программирования и длительной работы.</p>
+            <div class="model-meta"><span>Статус</span><b id="opus-model-status">Не настроена</b></div>
+            <div class="model-meta"><span>ID поставщика</span><b id="opus-model-id">—</b></div>
+          </article>
+          <article class="panel model-card">
+            <div class="model-symbol large orange">F</div><h2>Claude Fable 5.2</h2>
+            <p>Для наиболее сложных рассуждений и длительных агентных задач.</p>
+            <div class="model-meta"><span>Статус</span><b id="fable-model-status">Не настроена</b></div>
+            <div class="model-meta"><span>ID поставщика</span><b id="fable-model-id">—</b></div>
+          </article>
+          <article class="panel model-card">
+            <div class="model-symbol large">S</div><h2>Claude Sonnet 5.5</h2>
+            <p>Баланс скорости и возможностей для повседневных задач.</p>
+            <div class="model-meta"><span>Статус</span><b id="sonnet-model-status">Не настроена</b></div>
+            <div class="model-meta"><span>ID поставщика</span><b id="sonnet-model-id">—</b></div>
+          </article>
+          <article class="panel model-card">
+            <div class="model-symbol large orange">H</div><h2>Claude Haiku 5.5</h2>
+            <p>Быстрые ответы и задачи с большим потоком запросов.</p>
+            <div class="model-meta"><span>Статус</span><b id="haiku-model-status">Не настроена</b></div>
+            <div class="model-meta"><span>ID поставщика</span><b id="haiku-model-id">—</b></div>
+          </article>
+        </div>
+        <article class="panel">
+          <h2>Как это работает</h2>
+          <p class="muted">Шлюз использует Anthropic Messages API. Он рассчитан на официальный Claude Code CLI и на режим Gateway → Third-Party Inference в приложении Claude Desktop.</p>
+        </article>
+      </section>
+
+      <section class="page" id="page-usage">
+        <div class="page-heading">
+          <div><div class="eyebrow">АНАЛИТИКА</div><h1>Использование</h1><p>Статистика запросов, токенов и времени ответа.</p></div>
+          <button class="subtle-button" id="export-history">Экспорт CSV ↓</button>
+        </div>
+        <article class="panel quota-panel">
+          <div class="panel-head"><div><h2>Общая квота за последний час</h2><p>Единый лимит всех ключей mk_ и всех подключённых моделей</p></div><strong class="quota-value" id="usage-hourly">0 / 500 000 000</strong></div>
+          <div class="quota-track"><div class="quota-fill" id="usage-hourly-fill"></div></div>
+          <p class="footnote" id="usage-hourly-note">Учитываются фактический расход и резервы активных запросов. Это внутреннее ограничение сервиса, а не лимит Anthropic или гарантия пропускной способности.</p>
+        </article>
+        <div class="stats-grid compact">
+          <article class="stat-card"><span>Всего токенов</span><strong id="usage-total">0</strong></article>
+          <article class="stat-card"><span>Входящие</span><strong id="usage-input">0</strong></article>
+          <article class="stat-card"><span>Исходящие</span><strong id="usage-output">0</strong></article>
+          <article class="stat-card"><span>Запросы</span><strong id="usage-count">0</strong></article>
+        </div>
+        <article class="panel">
+          <div class="panel-head"><div><h2>Динамика за 24 часа</h2><p>Почасовой расход токенов по всем моделям</p></div><span class="chart-caption">Последние 24 часа</span></div>
+          <div id="usage-chart" class="usage-chart empty-state">График появится после первых запросов</div>
+        </article>
+        <article class="panel">
+          <div class="panel-head"><div><h2>Сравнение Opus и Fable</h2><p>Расход токенов за последние 24 часа</p></div></div>
+          <div id="model-compare" class="model-compare empty-state">Данные появятся после первых запросов</div>
+        </article>
+        <article class="panel">
+          <div class="panel-head"><div><h2>Расход по моделям</h2><p>Отдельная статистика Opus, Fable, Sonnet и Haiku за последние 48 часов</p></div></div>
+          <div id="usage-model-breakdown" class="empty-state">Загрузка…</div>
+        </article>
+        <article class="panel">
+          <div class="panel-head">
+            <div><h2>История запросов</h2><p>Фильтрация по периоду и модели; экспорт выбранного набора в CSV</p></div>
+            <div class="history-filters">
+              <select id="history-days" aria-label="Период истории"><option value="1">24 часа</option><option value="7">7 дней</option><option value="30" selected>30 дней</option></select>
+              <select id="history-model" aria-label="Фильтр модели"><option value="">Все модели</option></select>
+            </div>
+          </div>
+          <div id="usage-history" class="empty-state">Загрузка…</div>
+          <button class="secondary" id="history-more" hidden>Загрузить ещё</button>
+          <p class="footnote" id="usage-note"></p>
+        </article>
+      </section>
+
+      <section class="page" id="page-claude">
+        <div class="page-heading">
+          <div><div class="eyebrow">ИНТЕГРАЦИЯ</div><h1>Claude Desktop и Claude Code</h1><p>Подключение личного Model API к совместимым приложениям и инструментам.</p></div>
+        </div>
+        <div class="notice info">
+          <span class="notice-icon">i</span>
+          <div><strong>Личный шлюз Model API</strong><p>Адрес шлюза: HTTPS-адрес твоего сервиса Render. Доступ к панели защищён паролем владельца; API-запросы требуют отдельный ключ mk_. Для Desktop используется режим Gateway — не переменные CLI.</p></div>
+        </div>
+        <article class="panel">
+          <h2>1. Запусти Model API и настрой поставщика</h2>
+          <p class="muted">Запусти сервер командой ниже и оставь его включённым. В разделе «Настройки» сохрани отдельный API-ключ Anthropic из Claude Console — без него шлюз не сможет получать ответы моделей.</p>
+          <pre class="code-block">npm start</pre>
+          <p class="muted">Панель: HTTPS-адрес твоего сервиса Render</p>
+          <p class="footnote">При облачном размещении HTTPS предоставляет Render.</p>
+          <button class="secondary" data-goto="settings">Открыть настройки поставщика</button>
+        </article>
+        <article class="panel">
+          <h2>2. Создай личный ключ Model API</h2>
+          <p class="muted">Создай ключ в разделе API-ключи и скопируй его. Это ключ доступа к твоему шлюзу, а не ключ Anthropic. Не отправляй его в чат и никому не показывай.</p>
+          <button class="secondary" data-goto="keys">Открыть API-ключи</button>
+        </article>
+        <article class="panel">
+          <h2>3. Настрой официальное приложение Claude Desktop</h2>
+          <ol class="steps-list">
+            <li>Открой Claude Desktop. В меню ☰ выбери <b>Help → Troubleshooting → Enable Developer Mode</b>.</li>
+            <li>После перезапуска открой <b>Developer → Configure Third-Party Inference…</b>.</li>
+            <li>В разделе <b>Connection</b> выбери <b>Gateway</b>.</li>
+            <li><b>Credential kind:</b> Static API key.</li>
+            <li><b>Gateway base URL:</b> <code>https://&lt;имя-сервиса&gt;.onrender.com</code> — без окончания <code>/v1</code>.</li>
+            <li><b>Gateway API key:</b> вставь свой ключ <code>mk_...</code>.</li>
+            <li><b>Gateway auth scheme:</b> Bearer.</li>
+            <li>Нажми <b>Test connection</b>, затем <b>Apply Changes</b> и <b>Relaunch now</b>. Model API предоставляет <code>GET /v1/models</code>, поэтому Claude Desktop может автоматически обнаружить модели.</li>
+          </ol>
+          <p class="footnote">Точное название пунктов может немного отличаться в зависимости от версии Claude Desktop. Если приложение показывает выбор режима на стартовом экране, выбери Third-Party Inference. Для подключения из другого приложения используй опубликованный HTTPS-адрес сервиса.</p>
+        </article>
+        <article class="panel">
+          <h2>4. Проверь обнаружение моделей</h2>
+          <p class="muted">Проверка отправляет GET /v1/models с твоим ключом Model API и сверяет список с тем, что доступно сохранённому API-ключу провайдера. Генерация текста не запускается.</p>
+          <button class="secondary" id="desktop-discovery-test">Проверить ключ и список моделей</button>
+          <pre class="code-block" id="desktop-test-result">Проверка ещё не запускалась.</pre>
+        </article>
+        <article class="panel">
+          <h2>5. Доступные модельные ID</h2>
+          <p class="muted">В список Claude Desktop попадут только те из этих моделей, которые реально присутствуют в списке доступных моделей твоего провайдера. Сам факт обнаружения ещё не заменяет тест генерации.</p>
+          <div class="model-row"><div class="model-symbol">A</div><div class="model-info"><strong>Claude Opus 5.5</strong><small id="desktop-opus-id">claude-opus-5-5</small></div></div>
+          <div class="model-row"><div class="model-symbol orange">F</div><div class="model-info"><strong>Claude Fable 5.2</strong><small id="desktop-fable-id">claude-fable-5-2</small></div></div>
+        </article>
+        <article class="panel">
+          <h2>Дополнительно: Claude Code CLI</h2>
+          <p class="muted">Если нужен именно терминальный CLI, он настраивается отдельно через PowerShell. Это не конфигурация Desktop.</p>
+          <pre class="code-block">$env:ANTHROPIC_BASE_URL = "https://YOUR-SERVICE.onrender.com"
+$env:ANTHROPIC_AUTH_TOKEN = "mk_..."
+$env:CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = "1"
+claude</pre>
+        </article>
+      </section>
+
+      <section class="page" id="page-settings">
+        <div class="page-heading">
+          <div><div class="eyebrow">КОНФИГУРАЦИЯ</div><h1>Настройки</h1><p>Настройка подключения к поставщику. Проверка запрашивает список доступных моделей без генерации текста и расхода токенов ответа.</p></div>
+        </div>
+        <article class="panel">
+          <div class="panel-head"><div><h2>Anthropic API / совместимый поставщик</h2><p>Добавь API-ключ из Claude Console один раз.</p></div><span class="tag pending" id="provider-badge">Не настроен</span></div>
+          <label for="anthropic-key" class="muted">Anthropic API key (sk-ant-…)</label>
+          <input id="anthropic-key" type="password" autocomplete="off" placeholder="sk-ant-…">
+          <label for="anthropic-workspace-id" class="muted">Workspace ID (необязательно)</label>
+          <input id="anthropic-workspace-id" type="text" autocomplete="off" placeholder="wrkspc_…">
+          <p class="footnote">Если API-ключ создан с привязкой к одному Workspace, поле можно оставить пустым. Для ключа без привязки укажи Workspace ID из Claude Console.</p>
+          <h3 class="subsection-title">ID моделей поставщика</h3>
+          <p class="footnote">Официальные ID по умолчанию: claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5 и claude-haiku-5-5. Если твой провайдер использует другие ID, введи их здесь. Панель покажет только модели, которые вернул провайдер.</p>
+          <div class="model-id-grid">
+            <label for="model-id-opus">Opus model ID</label><input id="model-id-opus" type="text" maxlength="128" autocomplete="off">
+            <label for="model-id-fable">Fable model ID
